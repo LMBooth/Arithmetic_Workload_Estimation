@@ -57,6 +57,7 @@ from typing import Iterable
 import numpy as np
 
 try:
+    from scipy.stats import t as student_t
     from scipy.stats import wilcoxon
 except ImportError as err:  # pragma: no cover - SciPy is a hard dep
     raise SystemExit(
@@ -110,6 +111,12 @@ class CellSignificance:
     best_pipeline: str
     n_outer_folds: int
     mean_ba: float
+    outer_fold_ba_sd: float
+    outer_fold_ba_se: float
+    outer_fold_ba_min: float
+    outer_fold_ba_max: float
+    outer_fold_ba_ci_low: float
+    outer_fold_ba_ci_high: float
     bootstrap_ci_low: float
     bootstrap_ci_high: float
     chance: float
@@ -337,6 +344,47 @@ def _bootstrap_ci(
     return point, lo, hi
 
 
+def _descriptive_stats(values: Iterable[float], alpha: float = 0.05) -> dict[str, float | int]:
+    """Sample SD, SE, and t-based CI for a small vector of scalar metrics."""
+    arr = np.asarray(list(values), dtype=float)
+    arr = arr[np.isfinite(arr)]
+    n = int(arr.size)
+    if n == 0:
+        return {
+            "n": 0,
+            "mean": float("nan"),
+            "sd": float("nan"),
+            "se": float("nan"),
+            "ci95_low": float("nan"),
+            "ci95_high": float("nan"),
+            "min": float("nan"),
+            "max": float("nan"),
+        }
+    mean_value = float(arr.mean())
+    if n == 1:
+        sd_value = 0.0
+        se_value = 0.0
+        ci_low = mean_value
+        ci_high = mean_value
+    else:
+        sd_value = float(arr.std(ddof=1))
+        se_value = float(sd_value / math.sqrt(n))
+        critical = float(student_t.ppf(1.0 - alpha / 2.0, df=n - 1))
+        margin = critical * se_value
+        ci_low = mean_value - margin
+        ci_high = mean_value + margin
+    return {
+        "n": n,
+        "mean": mean_value,
+        "sd": sd_value,
+        "se": se_value,
+        "ci95_low": float(ci_low),
+        "ci95_high": float(ci_high),
+        "min": float(arr.min()),
+        "max": float(arr.max()),
+    }
+
+
 def _wilcoxon_vs_chance(
     outer_fold_values: list[float], chance: float
 ) -> tuple[float | None, float | None]:
@@ -519,6 +567,7 @@ def _per_cell_significance(
     out: list[CellSignificance] = []
     for key in sorted(cell_records.keys()):
         rec = cell_records[key]
+        fold_stats = _descriptive_stats(rec.outer_fold_balanced_accuracies)
         point, lo, hi = _bootstrap_ci(rec.outer_fold_balanced_accuracies, n_bootstrap, rng)
         w_stat, w_p = _wilcoxon_vs_chance(rec.outer_fold_balanced_accuracies, rec.chance)
         perm_p, obs_ba = _label_shuffle_permutation_p(
@@ -531,6 +580,12 @@ def _per_cell_significance(
                 best_pipeline=rec.best_pipeline,
                 n_outer_folds=len(rec.outer_fold_balanced_accuracies),
                 mean_ba=point,
+                outer_fold_ba_sd=float(fold_stats["sd"]),
+                outer_fold_ba_se=float(fold_stats["se"]),
+                outer_fold_ba_min=float(fold_stats["min"]),
+                outer_fold_ba_max=float(fold_stats["max"]),
+                outer_fold_ba_ci_low=float(fold_stats["ci95_low"]),
+                outer_fold_ba_ci_high=float(fold_stats["ci95_high"]),
                 bootstrap_ci_low=lo,
                 bootstrap_ci_high=hi,
                 chance=rec.chance,
@@ -549,8 +604,8 @@ def _per_cell_significance(
 def _paired_overlap_vs_baseline(
     baseline_records: dict[tuple[str, str, str], CellRecord],
     overlap_records: dict[tuple[str, str, str], CellRecord],
-    baseline_macro_f1: dict[tuple[str, str], float],
-    overlap_macro_f1: dict[tuple[str, str], float],
+    baseline_macro_f1: dict[tuple[str, str, str], float],
+    overlap_macro_f1: dict[tuple[str, str, str], float],
 ) -> PairedComparison:
     matched_keys = sorted(set(baseline_records.keys()) & set(overlap_records.keys()))
     if not matched_keys:
@@ -581,8 +636,8 @@ def _paired_overlap_vs_baseline(
             unchanged += 1
         if b_rec.best_model != o_rec.best_model:
             winners_changed += 1
-        f1b = baseline_macro_f1.get((dataset, protocol), float("nan"))
-        f1o = overlap_macro_f1.get((dataset, protocol), float("nan"))
+        f1b = baseline_macro_f1.get((scenario, dataset, protocol), float("nan"))
+        f1o = overlap_macro_f1.get((scenario, dataset, protocol), float("nan"))
         f1_baseline.append(f1b)
         f1_overlap.append(f1o)
         matched_cells.append(
@@ -595,6 +650,9 @@ def _paired_overlap_vs_baseline(
                 "baseline_balanced_accuracy": b_ba,
                 "overlap_balanced_accuracy": o_ba,
                 "delta_balanced_accuracy": delta,
+                "baseline_macro_f1": f1b,
+                "overlap_macro_f1": f1o,
+                "delta_macro_f1": f1o - f1b if np.isfinite(f1b) and np.isfinite(f1o) else float("nan"),
                 "winner_changed": b_rec.best_model != o_rec.best_model,
             }
         )
@@ -612,8 +670,10 @@ def _paired_overlap_vs_baseline(
 
     f1_b_arr = np.asarray(f1_baseline, dtype=float)
     f1_o_arr = np.asarray(f1_overlap, dtype=float)
-    f1_b_mean = float(np.nanmean(f1_b_arr)) if f1_b_arr.size else None
-    f1_o_mean = float(np.nanmean(f1_o_arr)) if f1_o_arr.size else None
+    f1_b_finite = f1_b_arr[np.isfinite(f1_b_arr)]
+    f1_o_finite = f1_o_arr[np.isfinite(f1_o_arr)]
+    f1_b_mean = float(f1_b_finite.mean()) if f1_b_finite.size else None
+    f1_o_mean = float(f1_o_finite.mean()) if f1_o_finite.size else None
     delta_f1 = (
         f1_o_mean - f1_b_mean if (f1_b_mean is not None and f1_o_mean is not None) else None
     )
@@ -649,6 +709,12 @@ def _format_p(p: float | None) -> str:
     return f"{p:.4f}"
 
 
+def _format_value(value: float | None, digits: int = 4) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return "n/a"
+    return f"{float(value):.{digits}f}"
+
+
 def _cell_significance_to_dict(rec: CellSignificance) -> dict:
     return {
         "scenario": rec.cell_key[0],
@@ -658,6 +724,14 @@ def _cell_significance_to_dict(rec: CellSignificance) -> dict:
         "best_pipeline": rec.best_pipeline,
         "n_outer_folds": rec.n_outer_folds,
         "mean_balanced_accuracy": rec.mean_ba,
+        "outer_fold_balanced_accuracy_sd": rec.outer_fold_ba_sd,
+        "outer_fold_balanced_accuracy_se": rec.outer_fold_ba_se,
+        "outer_fold_balanced_accuracy_min": rec.outer_fold_ba_min,
+        "outer_fold_balanced_accuracy_max": rec.outer_fold_ba_max,
+        "outer_fold_balanced_accuracy_ci95_t": [
+            rec.outer_fold_ba_ci_low,
+            rec.outer_fold_ba_ci_high,
+        ],
         "bootstrap_ci_95": [rec.bootstrap_ci_low, rec.bootstrap_ci_high],
         "chance_level": rec.chance,
         "wilcoxon_vs_chance_statistic": rec.wilcoxon_vs_chance_stat,
@@ -668,6 +742,36 @@ def _cell_significance_to_dict(rec: CellSignificance) -> dict:
         "bonferroni_threshold": rec.bonferroni_threshold,
         "survives_bonferroni": rec.survives_bonferroni,
     }
+
+
+def _summarise_modality_protocol_variability(per_cell: list[dict]) -> list[dict]:
+    """Summarise best-cell BA variability across class scenarios."""
+    grouped: dict[tuple[str, str, str], list[dict]] = {}
+    for row in per_cell:
+        key = (str(row["profile"]), str(row["dataset"]), str(row["protocol"]))
+        grouped.setdefault(key, []).append(row)
+
+    out: list[dict] = []
+    for (profile, dataset, protocol), rows in sorted(grouped.items()):
+        values = [float(row["mean_balanced_accuracy"]) for row in rows]
+        stats = _descriptive_stats(values)
+        out.append(
+            {
+                "profile": profile,
+                "dataset": dataset,
+                "protocol": protocol,
+                "n_scenarios": int(stats["n"]),
+                "mean_balanced_accuracy": stats["mean"],
+                "sd_balanced_accuracy": stats["sd"],
+                "se_balanced_accuracy": stats["se"],
+                "ci95_low_balanced_accuracy": stats["ci95_low"],
+                "ci95_high_balanced_accuracy": stats["ci95_high"],
+                "min_balanced_accuracy": stats["min"],
+                "max_balanced_accuracy": stats["max"],
+                "scenarios": sorted(str(row["scenario"]) for row in rows),
+            }
+        )
+    return out
 
 
 def _write_markdown(out_md: Path, summary: dict) -> None:
@@ -700,24 +804,55 @@ def _write_markdown(out_md: Path, summary: dict) -> None:
         )
         lines.append("")
 
+    variability = summary.get("modality_protocol_variability") or []
+    if variability:
+        lines.append("## Modality/protocol variability across class scenarios\n")
+        lines.append(
+            "| profile | dataset | protocol | n_scenarios | mean_BA | SD | SE | 95% CI | min | max |"
+        )
+        lines.append("|" + "|".join(["---"] * 10) + "|")
+        for rec in variability:
+            lines.append(
+                "| {profile} | {dataset} | {protocol} | {n} | {mean} | {sd} | {se} | [{lo}, {hi}] | {minv} | {maxv} |".format(
+                    profile=rec["profile"],
+                    dataset=rec["dataset"],
+                    protocol=rec["protocol"],
+                    n=rec["n_scenarios"],
+                    mean=_format_value(rec["mean_balanced_accuracy"]),
+                    sd=_format_value(rec["sd_balanced_accuracy"]),
+                    se=_format_value(rec["se_balanced_accuracy"]),
+                    lo=_format_value(rec["ci95_low_balanced_accuracy"]),
+                    hi=_format_value(rec["ci95_high_balanced_accuracy"]),
+                    minv=_format_value(rec["min_balanced_accuracy"]),
+                    maxv=_format_value(rec["max_balanced_accuracy"]),
+                )
+            )
+        lines.append("")
+
     lines.append("## Per-cell significance (best model in each scenario × dataset × protocol)\n")
-    header = "| profile | scenario | dataset | protocol | best_pipeline | n_folds | mean_BA | 95% CI | chance | Wilcoxon p (vs chance) | perm p | survives Bonferroni? |"
-    sep = "|" + "|".join(["---"] * 12) + "|"
+    header = "| profile | scenario | dataset | protocol | best_pipeline | n_folds | mean_BA | fold_SD | fold_SE | t 95% CI | bootstrap 95% CI | chance | Wilcoxon p (vs chance) | perm p | survives Bonferroni? |"
+    sep = "|" + "|".join(["---"] * 15) + "|"
     lines.append(header)
     lines.append(sep)
     for rec in summary["per_cell"]:
+        t_ci = rec["outer_fold_balanced_accuracy_ci95_t"]
+        boot_ci = rec["bootstrap_ci_95"]
         lines.append(
-            "| {profile} | {scenario} | {dataset} | {protocol} | {pipe} | {nf} | {ba:.4f} | [{lo:.4f}, {hi:.4f}] | {ch:.4f} | {wp} | {pp} | {bonf} |".format(
+            "| {profile} | {scenario} | {dataset} | {protocol} | {pipe} | {nf} | {ba} | {sd} | {se} | [{tlo}, {thi}] | [{blo}, {bhi}] | {ch} | {wp} | {pp} | {bonf} |".format(
                 profile=rec["profile"],
                 scenario=rec["scenario"],
                 dataset=rec["dataset"],
                 protocol=rec["protocol"],
                 pipe=rec["best_pipeline"],
                 nf=rec["n_outer_folds"],
-                ba=rec["mean_balanced_accuracy"],
-                lo=rec["bootstrap_ci_95"][0],
-                hi=rec["bootstrap_ci_95"][1],
-                ch=rec["chance_level"],
+                ba=_format_value(rec["mean_balanced_accuracy"]),
+                sd=_format_value(rec["outer_fold_balanced_accuracy_sd"]),
+                se=_format_value(rec["outer_fold_balanced_accuracy_se"]),
+                tlo=_format_value(t_ci[0]),
+                thi=_format_value(t_ci[1]),
+                blo=_format_value(boot_ci[0]),
+                bhi=_format_value(boot_ci[1]),
+                ch=_format_value(rec["chance_level"]),
                 wp=_format_p(rec["wilcoxon_vs_chance_pvalue"]),
                 pp=_format_p(rec["permutation_pvalue"]),
                 bonf="yes" if rec["survives_bonferroni"] else "no",
@@ -910,16 +1045,11 @@ def main(argv: list[str] | None = None) -> int:
     if baseline_records and overlap_records:
         f1_full_baseline = _resolve_paired_macro_f1(baseline_payloads)
         f1_full_overlap = _resolve_paired_macro_f1(overlap_payloads)
-        # Run per-scenario lookups so that f1 values match the cells we paired.
-        # We collapse to a single dict per profile because the public best_models
-        # block already keys macro-F1 by (dataset, protocol) per scenario.
         paired_summary = _paired_overlap_vs_baseline(
             baseline_records,
             overlap_records,
-            {(ds, pr): f1_full_baseline.get((sc, ds, pr), float("nan"))
-             for (sc, ds, pr) in baseline_records.keys()},
-            {(ds, pr): f1_full_overlap.get((sc, ds, pr), float("nan"))
-             for (sc, ds, pr) in overlap_records.keys()},
+            f1_full_baseline,
+            f1_full_overlap,
         )
         paired_dict = paired_summary.__dict__.copy()
 
@@ -932,6 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
         "n_cells_total": n_cells_total,
         "bonferroni_threshold": bonferroni_threshold,
         "per_cell": per_cell_dicts,
+        "modality_protocol_variability": _summarise_modality_protocol_variability(per_cell_dicts),
         "per_cell_summary_counts": _summarise_counts(per_cell_dicts),
         "paired_overlap_vs_baseline": paired_dict,
         "hr_baseline_vs_task": hr_dict,
@@ -953,77 +1084,6 @@ def main(argv: list[str] | None = None) -> int:
             "Paired Wilcoxon (3 s > 6 s): W=%.0f, p=%s, n=%d",
             paired_summary.wilcoxon_statistic,
             _format_p(paired_summary.wilcoxon_pvalue),
-            paired_summary.paired_n,
-        )
-    LOGGER.info(
-        "Per-cell counts: %s",
-        json.dumps(summary["per_cell_summary_counts"]),
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-ict(r) for r in baseline_significance + overlap_significance
-    ]
-
-    paired_summary: PairedComparison | None = None
-    paired_dict: dict | None = None
-    if baseline_records and overlap_records:
-        f1_full_baseline = _resolve_paired_macro_f1(baseline_payloads)
-        f1_full_overlap = _resolve_paired_macro_f1(overlap_payloads)
-        paired_summary = _paired_overlap_vs_baseline(
-            baseline_records,
-            overlap_records,
-            {(ds, pr): f1_full_baseline.get((sc, ds, pr), float("nan"))
-             for (sc, ds, pr) in baseline_records.keys()},
-            {(ds, pr): f1_full_overlap.get((sc, ds, pr), float("nan"))
-             for (sc, ds, pr) in overlap_records.keys()},
-        )
-        paired_dict = paired_summary.__dict__.copy()
-
-    hr_dict = _paired_hr_test(args.baseline_qc_summary)
-
-    summary = {
-        "n_bootstrap": args.n_bootstrap,
-        "n_permutations": args.n_permutations,
-        "random_seed": args.random_seed,
-        "n_cells_total": n_cells_total,
-        "bonferroni_threshold": bonferroni_threshold,
-        "per_cell": per_cell_dicts,
-        "per_cell_summary_counts": _summarise_counts(per_cell_dicts),
-        "paired_overlap_vs_baseline": paired_dict,
-        "hr_baseline_vs_task": hr_dict,
-        "inputs": {
-            "baseline_reports": str(args.baseline_reports),
-            "overlap_reports": str(args.overlap_reports) if args.overlap_reports else None,
-            "baseline_qc_summary": str(args.baseline_qc_summary) if args.baseline_qc_summary else None,
-        },
-    }
-
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    with args.out_json.open("w", encoding="utf-8") as fh:
-        json.dump(summary, fh, indent=2, default=float)
-    _write_markdown(args.out_md, summary)
-
-    LOGGER.info("Wrote %s and %s", args.out_json, args.out_md)
-    if paired_summary is not None:
-        LOGGER.info(
-            "Paired Wilcoxon (3 s > 6 s): W=%.0f, p=%s, n=%d",
-            paired_summary.wilcoxon_statistic,
-            _format_p(paired_summary.wilcoxon_pvalue),
-            paired_summary.paired_n,
-        )
-    LOGGER.info(
-        "Per-cell counts: %s",
-        json.dumps(summary["per_cell_summary_counts"]),
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-ilcoxon_pvalue),
             paired_summary.paired_n,
         )
     LOGGER.info(
